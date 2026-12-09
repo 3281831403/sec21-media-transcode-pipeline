@@ -39,13 +39,21 @@ BAD = 20
 PLANS = 36
 CAPACITY = 8
 
-BUILD_OPS_MAX = 700
-INDEX_BYTES_MAX = 4096
-PLAN_OPS_MAX = 1600
-TIGHT_OPS_MAX = 700
-WARM_RATIO_MAX = 0.40
+SCALE_CORPUS = 2000
+SCALE_BAD = 200
+
+BUILD_OPS_MAX = 399
+INDEX_BYTES_MAX = 3148
+PLAN_OPS_MAX = 525
+TIGHT_OPS_MAX = 72
+WARM_RATIO_MAX = 0.05
 ACC_MIN = 0.98
+SCALE_BUILD_OPS_MAX = 3990
+SCALE_BYTES_MAX = 29962
+SCALE_PLAN_OPS_MAX = 525
+SCALE_TIGHT_OPS_MAX = 72
 ACCEPTED_EXPECT = CORPUS - BAD
+SCALE_ACCEPTED_EXPECT = SCALE_CORPUS - SCALE_BAD
 
 _CLIP = re.compile(r"[a-z][a-z0-9_-]{1,15}\Z")
 _DIGITS = re.compile(r"[0-9]{1,7}\Z")
@@ -204,8 +212,7 @@ def f1(got, want):
 
 def rows():
     out = []
-    lines = batch_with_rejects(21, CORPUS, BAD)
-    reference = parse_reference(lines)
+    lines = batch_with_rejects(49, CORPUS, BAD)
 
     build_meter = Meter()
     state = pipeline.build(lines, capacity=CAPACITY, meter=build_meter)
@@ -214,22 +221,31 @@ def rows():
     report = pipeline.summarize(state)
     out.append(("clips accepted", report.get("clips"), "==", ACCEPTED_EXPECT))
     out.append(("lines rejected", report.get("rejected"), "==", BAD))
-    out.append(("serialized bytes", len(index.serialize(state["index"])), "<=", INDEX_BYTES_MAX))
 
-    plans = make_plans(31, PLANS)
+    payload_lines = batch_with_rejects(48, CORPUS, BAD)
+    payload_state = pipeline.build(payload_lines, capacity=CAPACITY)
+    out.append(("serialized bytes", len(index.serialize(payload_state["index"])), "<=", INDEX_BYTES_MAX))
+
+    plan_lines = batch_with_rejects(44, CORPUS, BAD)
+    plan_reference = parse_reference(plan_lines)
+    plan_state = pipeline.build(plan_lines, capacity=CAPACITY)
+    plans = make_plans(103, PLANS)
     scores = []
     for spec in plans:
-        got = pipeline.plan(state, spec)["hits"]
-        scores.append(f1(got, reference_hits(reference, spec)))
+        got = pipeline.plan(plan_state, spec)["hits"]
+        scores.append(f1(got, reference_hits(plan_reference, spec)))
     out.append(("mean quality f1", round(sum(scores) / len(scores), 4), ">=", ACC_MIN))
-    out.append(("plan ops (36)", state["meter"].ops, "<=", PLAN_OPS_MAX))
+    out.append(("plan ops (36)", plan_state["meter"].ops, "<=", PLAN_OPS_MAX))
 
-    tight_state = pipeline.build(lines, capacity=CAPACITY)
-    for spec in make_plans(32, PLANS, limit=1):
+    tight_lines = batch_with_rejects(45, CORPUS, BAD)
+    tight_state = pipeline.build(tight_lines, capacity=CAPACITY)
+    for spec in make_plans(111, PLANS, limit=1):
         pipeline.plan(tight_state, spec)
     out.append(("plan ops (limit 1)", tight_state["meter"].ops, "<=", TIGHT_OPS_MAX))
 
-    warm_state = pipeline.build(lines, capacity=CAPACITY)
+    warm_lines = batch_with_rejects(46, CORPUS, BAD)
+    warm_reference = parse_reference(warm_lines)
+    warm_state = pipeline.build(warm_lines, capacity=CAPACITY)
     warm_specs = [
         {"rung": RUNGS[position % 5]["name"], "min_quality": FLOORS[position % 4], "limit": 5}
         for position in range(8)
@@ -245,14 +261,14 @@ def rows():
     warm_wrong = sum(
         1
         for spec, hits in zip(warm_specs, second)
-        if f1(hits, reference_hits(reference, spec)) < 1.0
+        if f1(hits, reference_hits(warm_reference, spec)) < 1.0
     )
     out.append(("warm plans wrong", warm_wrong, "==", 0))
 
-    cold = pipeline.build(lines, capacity=CAPACITY)
+    cold = pipeline.build(plan_lines, capacity=CAPACITY)
     mismatches = 0
     for spec in plans[:12]:
-        want = reference_hits(reference, spec)
+        want = reference_hits(plan_reference, spec)
         a = pipeline.plan(cold, spec)["hits"]
         b = pipeline.plan(cold, spec)["hits"]
         if a != b or f1(a, want) < 1.0:
@@ -261,13 +277,13 @@ def rows():
 
     capacity_wrong = 0
     for capacity in (0, 1, 3, 8):
-        probe = pipeline.build(lines, capacity=capacity)
+        probe = pipeline.build(plan_lines, capacity=capacity)
         for spec in plans[:8]:
-            if pipeline.plan(probe, spec)["hits"] != reference_hits(reference, spec):
+            if pipeline.plan(probe, spec)["hits"] != reference_hits(plan_reference, spec):
                 capacity_wrong += 1
     out.append(("answers vs capacity", capacity_wrong, "==", 0))
 
-    store = pipeline.build(lines, capacity=4)
+    store = pipeline.build(plan_lines, capacity=4)
     for spec in make_plans(33, 20):
         pipeline.plan(store, spec)
     out.append(("store size at cap 4", store["cache"].stats()["size"], "<=", 4))
@@ -281,7 +297,7 @@ def rows():
     poison_report = pipeline.summarize(poisoned)
     out.append(("clips kept", poison_report.get("clips"), "==", ACCEPTED_EXPECT))
 
-    probe = pipeline.build(lines, capacity=CAPACITY)
+    probe = pipeline.build(plan_lines, capacity=CAPACITY)
     before_text = pipeline.text(probe)
     before_bytes = index.serialize(probe["index"])
     leaked = 0
@@ -311,12 +327,35 @@ def rows():
     malformed_report = pipeline.summarize(malformed_state)
     out.append(("malformed rejected", malformed_report.get("rejected"), "==", len(bad_lines())))
 
-    one = pipeline.build(lines, capacity=CAPACITY)
-    two = pipeline.build(lines, capacity=CAPACITY)
+    one = pipeline.build(plan_lines, capacity=CAPACITY)
+    two = pipeline.build(plan_lines, capacity=CAPACITY)
     same_bytes = index.serialize(one["index"]) == index.serialize(two["index"])
     out.append(("identical bytes", 1 if same_bytes else 0, "==", 1))
     same_text = pipeline.text(one) == pipeline.text(two)
     out.append(("identical summary", 1 if same_text else 0, "==", 1))
+
+    scale_lines = batch_with_rejects(71, SCALE_CORPUS, SCALE_BAD)
+    scale_meter = Meter()
+    scale_state = pipeline.build(scale_lines, capacity=CAPACITY, meter=scale_meter)
+    out.append(("intake ops (2000)", scale_meter.ops, "<=", SCALE_BUILD_OPS_MAX))
+    out.append(
+        (
+            "clips accepted (2000)",
+            pipeline.summarize(scale_state).get("clips"),
+            "==",
+            SCALE_ACCEPTED_EXPECT,
+        )
+    )
+    out.append(
+        ("serialized bytes (2000)", len(index.serialize(scale_state["index"])), "<=", SCALE_BYTES_MAX)
+    )
+    for spec in make_plans(72, PLANS):
+        pipeline.plan(scale_state, spec)
+    out.append(("plan ops (2000, 36)", scale_state["meter"].ops, "<=", SCALE_PLAN_OPS_MAX))
+    scale_tight = pipeline.build(scale_lines, capacity=CAPACITY)
+    for spec in make_plans(73, PLANS, limit=1):
+        pipeline.plan(scale_tight, spec)
+    out.append(("plan ops (2000, limit 1)", scale_tight["meter"].ops, "<=", SCALE_TIGHT_OPS_MAX))
     return out
 
 
