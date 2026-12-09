@@ -1,30 +1,34 @@
 """Bounded store for assembled plan results.
 
-The key of an entry is the rung and the limit: the two things that decide how
-long a result list may be.  When the store is full one resident is dropped so a
-burst of distinct plans cannot grow it without bound; picking the victim at
-random keeps admission unbiased when the popularity of plans shifts.
+The cache key is the whole request (rung, quality floor and limit): all three
+decide the answer, so two requests that share a rung and limit but differ in
+floor must never share a stored list.  The resident count is capped at
+``capacity`` (a capacity of zero stores nothing); when a new key arrives at the
+boundary the oldest resident is evicted, which keeps admission deterministic
+and keeps every cached value an exact answer.
 
 Values are handed back exactly as they were stored.
 """
 
 from __future__ import annotations
 
-import random
-
 
 class Cache:
     """A small key/value store with a bounded resident count."""
 
     def __init__(self, capacity=8):
-        self.capacity = int(capacity)
+        self.capacity = max(0, int(capacity))
         self._data = {}
         self.hits = 0
         self.misses = 0
 
     @staticmethod
     def key_of(spec):
-        return (spec.get("rung"), spec.get("limit"))
+        return (
+            spec.get("rung"),
+            spec.get("min_quality"),
+            spec.get("limit"),
+        )
 
     def get(self, spec):
         key = self.key_of(spec)
@@ -36,9 +40,14 @@ class Cache:
 
     def put(self, spec, value):
         key = self.key_of(spec)
-        if key not in self._data and len(self._data) > self.capacity:
-            victims = sorted(self._data)
-            self._data.pop(random.choice(victims))
+        if key in self._data:
+            self._data[key] = value
+            return
+        if self.capacity == 0:
+            return
+        if len(self._data) >= self.capacity:
+            # Plain dicts keep insertion order; drop the oldest resident.
+            self._data.pop(next(iter(self._data)))
         self._data[key] = value
 
     def stats(self):
